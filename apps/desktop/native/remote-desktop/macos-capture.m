@@ -711,6 +711,7 @@ int main(int argc, const char *argv[]) {
     }];
     __block BOOL requested = NO;
     __block BOOL binaryReply = NO;
+    __block uint64_t requestNumber = 0;
     // The picture version the parent last received in full.
     __block uint64_t sentVersion = 0;
     atomic_store(&lastRequest, time(NULL));
@@ -756,7 +757,7 @@ int main(int argc, const char *argv[]) {
           else {
             if (binaryReply) {
               char header[64];
-              snprintf(header, sizeof(header), "{\"bytes\":%zu", (size_t)latest.length);
+              snprintf(header, sizeof(header), "{\"bytes\":%zu,\"pacedFps\":%d", (size_t)latest.length, fps);
               appendText(data, header);
             } else {
               appendText(data, "{\"jpeg\":\"");
@@ -797,7 +798,7 @@ int main(int argc, const char *argv[]) {
         CGSize spaces[] = { CGSizeMake(IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface)), pixelSpace, pointSpace };
         [frames acceptSurface:surface dirty:rects count:count spaces:spaces spaceCount:sizeof(spaces) / sizeof(spaces[0])];
       }
-      reply();
+      if (!binaryReply || frames.version != sentVersion) reply();
     };
     typedef const CGRect *(*UpdateRects)(CFTypeRef, int32_t, size_t *);
     UpdateRects updateRects = (UpdateRects)dlsym(RTLD_DEFAULT, "CGDisplayStreamUpdateGetRects");
@@ -913,7 +914,14 @@ int main(int argc, const char *argv[]) {
         dispatch_async(queue, ^{
           requested = YES;
           binaryReply = byte == 'b';
-          reply();
+          uint64_t number = ++requestNumber;
+          if (!binaryReply || !sentVersion || frames.version != sentVersion) {
+            reply();
+            return;
+          }
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / fps), queue, ^{
+            if (requested && requestNumber == number) reply();
+          });
         });
       }
       quit(0);
