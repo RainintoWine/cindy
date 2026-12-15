@@ -357,6 +357,9 @@ export class NativeDesktopCapture {
   private windows: WindowsDesktopConnection | null = null;
   private macGpu: MacGpuCapture | null = null;
   private macGpuFailed = false;
+  noteInput(): void {
+    this.macGpu?.noteActivity();
+  }
   private child: ChildProcessWithoutNullStreams | null = null;
   private display = '';
   private config = '';
@@ -490,6 +493,7 @@ export class NativeDesktopCapture {
             this.config = config;
             this.macGpu = new MacGpuCapture({
               ...texture, display, fps, cursorHelper, edge: profile.physicalMaxEdge,
+              adaptive: (settings?.quality ?? 'auto') === 'auto',
               excluded: this.excludedWindows ? this.excludedWindows.split(',').map(Number) : [],
             });
           }
