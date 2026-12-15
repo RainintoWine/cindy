@@ -11,7 +11,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { NativeCaptureFrame, NativeUnchangedFrame } from '../../shared/remoteDesktop';
+import type { NativeVideoFrame } from '../../shared/remoteDesktop';
+import { MacCaptureReply, type CaptureMetadata } from './macCaptureReply';
 import { desktopVideoFramerate, desktopVideoProfile } from '../../shared/remoteDesktopQuality';
 import { createLogger } from '../logger';
 import { openWindowsDesktopConnection, type WindowsDesktopConnection } from './windowsHost';
@@ -274,7 +275,8 @@ export async function resolveX11CaptureDisplay(
 export class NativeDesktopCapture {
   constructor(private readonly options: { encodeOnRequest?: boolean } = {}) {}
 
-  private lastJpeg = '';
+  private lastJpeg: string | Uint8Array<ArrayBuffer> = '';
+  private binarySupported = false;
   private lastCursor: RemoteDesktopCursorFrame['cursor'] = null;
   private pictureVersion = 0;
   private deliveredVersion = 0;
@@ -338,13 +340,13 @@ export class NativeDesktopCapture {
     overlay: boolean,
     settings: RemoteDesktopVideoSettings | undefined,
     request: { unchanged: true; keyframe?: boolean },
-  ): Promise<string | NativeCaptureFrame | NativeUnchangedFrame | null>;
+  ): Promise<NativeVideoFrame>;
   async frame(
     display: string,
     overlay = false,
     settings?: RemoteDesktopVideoSettings,
     request?: { unchanged: true; keyframe?: boolean },
-  ): Promise<string | NativeCaptureFrame | NativeUnchangedFrame | null> {
+  ): Promise<NativeVideoFrame> {
     const profile = desktopVideoProfile(settings);
     const fps = desktopVideoFramerate(settings);
     if (process.platform === 'win32') {
@@ -379,7 +381,8 @@ export class NativeDesktopCapture {
           );
           if (typeof decoded === 'string') return decoded;
           if ('unchanged' in decoded) {
-            if (!this.lastJpeg) throw new Error('INVALID_CURSOR_FRAME');
+            if (!this.lastJpeg || typeof this.lastJpeg !== 'string')
+              throw new Error('INVALID_CURSOR_FRAME');
             if (
               request?.unchanged &&
               !request.keyframe &&
@@ -519,14 +522,13 @@ export class NativeDesktopCapture {
       const frameBytes = !linux ? profile.maxFrameBytes : 1_000_000;
       const jpegLimit = Math.ceil(frameBytes / 3) * 4;
       const textLimit = jpegLimit + 166_664;
-      return await new Promise<string | NativeCaptureFrame | NativeUnchangedFrame | null>(
+      const binaryReply =
+        this.binarySupported && request?.unchanged ? new MacCaptureReply(frameBytes) : undefined;
+      return await new Promise<NativeVideoFrame>(
         (resolve, reject) => {
           const chunks: Buffer[] = [];
           let size = 0;
-          const finish = (
-            frame: string | NativeCaptureFrame | NativeUnchangedFrame | null,
-            error?: Error,
-          ) => {
+          const finish = (frame: NativeVideoFrame, error?: Error) => {
             if (frame && generation === this.generation) {
               this.confirmedExclusion = this.excludedWindows;
               this.failures = 0;
@@ -538,22 +540,25 @@ export class NativeDesktopCapture {
             else resolve(frame);
           };
           const receive = (chunk: Buffer) => {
-            chunks.push(chunk);
-            size += chunk.length;
-            if (size > textLimit) {
-              this.stop();
-              return;
+            let text = '';
+            if (!binaryReply) {
+              chunks.push(chunk);
+              size += chunk.length;
+              if (size > textLimit) {
+                this.stop();
+                return;
+              }
+              if (chunk[chunk.length - 1] !== 0x0a) return;
+              text = Buffer.concat(chunks, size).toString('ascii');
             }
-            if (chunk[chunk.length - 1] !== 0x0a) return;
-            const text = Buffer.concat(chunks, size).toString('ascii');
             if (overlay || !linux) {
               try {
-                const value = JSON.parse(text) as {
-                  jpeg?: unknown;
-                  cursor?: unknown;
-                  same?: unknown;
-                  change?: unknown;
-                };
+                const value: CaptureMetadata | undefined =
+                  binaryReply ? binaryReply.push(chunk) : JSON.parse(text);
+                if (!value) {
+                  if (binaryReply) return;
+                  throw new Error('INVALID_CURSOR_FRAME');
+                }
                 const cursor = !overlay
                   ? null
                   : value.same === true && value.cursor === undefined
@@ -571,32 +576,49 @@ export class NativeDesktopCapture {
                     this.deliveredVersion === this.pictureVersion
                   )
                     return finish({ unchanged: true, cursor });
-                  if (request?.unchanged) this.deliveredVersion = this.pictureVersion;
-                  return finish(
-                    overlay || request?.unchanged ? { jpeg: this.lastJpeg, cursor } : this.lastJpeg,
-                  );
+                  if (request?.unchanged) {
+                    this.deliveredVersion = this.pictureVersion;
+                    return finish(
+                      typeof this.lastJpeg === 'string'
+                        ? { jpeg: this.lastJpeg, cursor }
+                        : { jpegBytes: this.lastJpeg, cursor },
+                    );
+                  }
+                  const jpeg =
+                    typeof this.lastJpeg === 'string'
+                      ? this.lastJpeg
+                      : Buffer.from(this.lastJpeg.buffer).toString('base64');
+                  return finish(overlay ? { jpeg, cursor } : jpeg);
                 }
+                const jpeg = value.jpeg;
                 if (
-                  typeof value.jpeg !== 'string' ||
-                  value.jpeg.length > jpegLimit ||
-                  !isStrictBase64Chars(value.jpeg)
+                  !(jpeg instanceof Uint8Array) &&
+                  (typeof jpeg !== 'string' || jpeg.length > jpegLimit || !isStrictBase64Chars(jpeg))
                 )
                   throw new Error('INVALID_CURSOR_FRAME');
+                if (
+                  value.binary === true &&
+                  process.platform === 'darwin' &&
+                  this.options.encodeOnRequest
+                )
+                  this.binarySupported = true;
                 const follows = this.deliveredVersion === this.pictureVersion;
                 this.pictureVersion++;
-                this.lastJpeg = process.platform === 'darwin' ? value.jpeg : '';
-                if (!request?.unchanged)
-                  return finish(overlay ? { jpeg: value.jpeg, cursor } : value.jpeg);
+                this.lastJpeg = process.platform === 'darwin' ? jpeg : '';
+                if (!request?.unchanged && typeof jpeg === 'string')
+                  return finish(overlay ? { jpeg, cursor } : jpeg);
                 this.deliveredVersion = this.pictureVersion;
                 const change = value.change;
+                const picture =
+                  typeof jpeg === 'string' ? { jpeg, cursor } : { jpegBytes: jpeg, cursor };
                 return finish(
                   follows &&
                     typeof change === 'number' &&
                     Number.isFinite(change) &&
                     change >= 0 &&
                     change <= 1
-                    ? { jpeg: value.jpeg, cursor, change }
-                    : { jpeg: value.jpeg, cursor },
+                    ? { ...picture, change }
+                    : picture,
                 );
               } catch {
                 this.stop();
@@ -618,7 +640,7 @@ export class NativeDesktopCapture {
           }, waitMs);
           this.cancel = (error) => finish(null, error);
           child.stdout.on('data', receive);
-          child.stdin.write('f');
+          child.stdin.write(binaryReply ? 'b' : 'f');
         },
       );
     } finally {
@@ -639,6 +661,7 @@ export class NativeDesktopCapture {
     this.display = '';
     this.busy = false;
     this.lastJpeg = '';
+    this.binarySupported = false;
     this.lastCursor = null;
     this.pictureVersion = this.deliveredVersion = 0;
     if (child) {
