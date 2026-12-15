@@ -13,6 +13,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { NativeVideoFrame } from '../../shared/remoteDesktop';
 import { MacCaptureReply, type CaptureMetadata } from './macCaptureReply';
+import { MacGpuCapture, macGpuCaptureEnabled, type MacGpuOptions } from './macGpuCapture';
 import { desktopVideoFramerate, desktopVideoProfile } from '../../shared/remoteDesktopQuality';
 import { createLogger } from '../logger';
 import { openWindowsDesktopConnection, type WindowsDesktopConnection } from './windowsHost';
@@ -297,6 +298,12 @@ export async function resolveX11CaptureDisplay(
   return pending;
 }
 
+type VideoRequest = {
+  unchanged: true;
+  keyframe?: boolean;
+  texture?: Pick<MacGpuOptions, 'target' | 'current'>;
+};
+
 export class NativeDesktopCapture {
   constructor(private readonly options: { encodeOnRequest?: boolean } = {}) {}
 
@@ -348,6 +355,8 @@ export class NativeDesktopCapture {
     if (!frame || !this.privacyReady) throw new Error('DESKTOP_PRIVACY_UNAVAILABLE');
   }
   private windows: WindowsDesktopConnection | null = null;
+  private macGpu: MacGpuCapture | null = null;
+  private macGpuFailed = false;
   private child: ChildProcessWithoutNullStreams | null = null;
   private display = '';
   private config = '';
@@ -364,13 +373,13 @@ export class NativeDesktopCapture {
     display: string,
     overlay: boolean,
     settings: RemoteDesktopVideoSettings | undefined,
-    request: { unchanged: true; keyframe?: boolean },
+    request: VideoRequest,
   ): Promise<NativeVideoFrame>;
   async frame(
     display: string,
     overlay = false,
     settings?: RemoteDesktopVideoSettings,
-    request?: { unchanged: true; keyframe?: boolean },
+    request?: VideoRequest,
   ): Promise<NativeVideoFrame> {
     const profile = desktopVideoProfile(settings);
     const fps = desktopVideoFramerate(settings);
@@ -442,7 +451,7 @@ export class NativeDesktopCapture {
       }
     }
     const config = [overlay, fps, settings?.quality ?? 'auto'].join(':');
-    if (this.child && this.config !== config) this.stop();
+    if ((this.child || this.macGpu) && this.config !== config) this.stop();
     const linux = process.platform === 'linux';
     const x11 = linux && isX11Desktop() && /^[0-9]{1,20}$/.test(display);
     const gnome = linux && GNOME_DISPLAY.test(display);
@@ -458,6 +467,11 @@ export class NativeDesktopCapture {
     if (this.busy) return null;
     if (this.onlyWindow && (linux || !overlay)) return null;
     if (this.display && this.display !== display) this.stop();
+    if (this.macGpu && request && (!request.texture || request.texture.target !== this.macGpu.options.target))
+      this.stop();
+    const texture = !this.onlyWindow && !this.macGpuFailed && request?.texture && macGpuCaptureEnabled()
+      ? request.texture : undefined;
+    if (texture && this.child && !this.macGpu) this.stop();
     const restartDelay = this.child ? 0 : this.retryAt - Date.now();
     if (restartDelay > 0 && request && !request.keyframe) return null;
     this.busy = true;
@@ -466,6 +480,33 @@ export class NativeDesktopCapture {
       if (restartDelay > 0) {
         await new Promise((resolve) => setTimeout(resolve, restartDelay));
         if (generation !== this.generation) return null;
+      }
+      if (texture) {
+        try {
+          if (!this.macGpu) {
+            const cursorHelper = overlay ? await binary() : undefined;
+            if (this.generation !== generation || !texture.current()) return null;
+            this.display = display;
+            this.config = config;
+            this.macGpu = new MacGpuCapture({
+              ...texture, display, fps, cursorHelper, edge: profile.physicalMaxEdge,
+              excluded: this.excludedWindows ? this.excludedWindows.split(',').map(Number) : [],
+            });
+          }
+          const frame = await this.macGpu.frame(request?.keyframe === true);
+          if (generation !== this.generation || !texture.current()) return null;
+          if (frame && 'textureId' in frame) this.confirmedExclusion = this.excludedWindows;
+          return frame;
+        } catch (error) {
+          if (generation !== this.generation || !texture.current()) return null;
+          this.macGpu?.stop();
+          this.macGpu = null;
+          this.macGpuFailed = true;
+          this.confirmedExclusion = '';
+          log.warn('Mac GPU capture falling back to native JPEG', {
+            reason: error instanceof Error ? error.message : 'screen unavailable',
+          });
+        }
       }
       const cold = !this.child;
       if (!this.child) {
@@ -683,6 +724,9 @@ export class NativeDesktopCapture {
     clearX11CaptureDisplayCache();
     this.confirmedExclusion = '';
     this.generation++;
+    this.macGpu?.stop();
+    this.macGpu = null;
+    this.macGpuFailed = false;
     this.windows?.close();
     this.windows = null;
     this.cancel?.();
